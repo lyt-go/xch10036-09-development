@@ -71,6 +71,67 @@ npm run dev
 | AI模型配置 | `ai_model_config` | 模型配置 | 模型编号、模型名称、预测目标 |
 | 报告生成 | `report_generate` | 评估报告 | 报告编号、对应桥梁、报告类型 |
 
+## 竣工分部验收与病害关闭闭环
+
+维修方案竣工前必须具备**与实际部位一致的分部验收记录**，验收凭据来自已登记合格、
+经复核员签字的**复测结果**。该闭环在通用资源路由之外提供领域引擎
+`backend/app/services/acceptance_flow.py`（sqlite 持久化，表前缀 `af_`）与专用路由
+`/api/acceptance`，并把六个台账同时注册为通用模块（可经 `/api/<module>` 列表/登记/动作）：
+
+| 模块 key | 业务对象 | 说明 |
+| --- | --- | --- |
+| `retest_result` | 复测结果 | 一次物理复测一条事件（`物理事件号` 唯一），成功的物理复测只计一次 |
+| `acceptance_record` | 分部验收记录 / 合格依据 | 复核员对合格复测签字，保存原签字；同部位多份方案可共用 |
+| `closure_order` | 病害关闭单（核销单） | 一份方案一张单；核销请求支持幂等键，中断重试返回原受理单 |
+| `correction_order` | 更正单 | 复核员收窄依据证明范围（如只证明西台一半），只作用于被更正依据 |
+| `supplement_order` | 补核单 | 指回原已受理关闭单（`原关闭单号`），登记缺口复测并签合格后续办 |
+| `consumption_ledger` | 凭据消耗台账 | 自动生成的消耗流水：申报范围、实际消耗范围、更正后证明范围、缺口 |
+
+核心不变量：
+
+- **部位/台位严格匹配**：桥面与伸缩缝各用各的凭据；西台合格不能替东台结案，
+  桥面凭据不能用于伸缩缝方案（`scope_covers` 做桥梁/部位/台位/纵向区间四层校验）。
+- **一份依据、多份方案、各结各的责任**：西台一次复测签字的 `BAS-WX-D-01`
+  同时支撑 `REPA-A`、`REPA-B` 两份同部位待验收方案；每张关闭单各有消耗记录，
+  但原始物理复测事件始终只有一条，重试不重复建单、不重复消耗。
+- **中断重试幂等**：`POST /api/acceptance/writeoff` 传同一 `request_key`
+  （或同方案同依据的自然重试）返回原关闭单与首次回执；修复完成提交同样幂等。
+- **更正与补核可溯源**：更正签发后，受影响的原关闭单自动生成补核单；
+  `GET /api/acceptance/trace?basis_no=...`、`/closures/{no}/trace`
+  可查到“原已受理关闭单 ← 补核单”的续办链、原签字与真正消耗的范围。
+- **更正不跨台位**：西台更正不撤下东台独立签字依据 `BAS-ET-D-01`（林岚签字）。
+
+内置叙述场景（种子数据，桥梁 `BRID-005 滨江大桥`）：
+
+- 西台桥面：复测 `RT-WX-D-01`（赵衡签字依据 `BAS-WX-D-01`）→ 方案 `REPA-A`/`REPA-B`；
+- 东台桥面：独立复测 `RT-ET-D-01`（林岚签字依据 `BAS-ET-D-01`）→ 方案 `REPA-C`；
+- 西台伸缩缝：`RT-WX-EJ-01` / `BAS-WX-EJ-01` → 方案 `REPA-D`。
+
+典型编排（也可直接运行 `backend/tests/test_acceptance_closure.py` 查看完整断言）：
+
+```bash
+# 场景快照（含全部种子实体与链条）
+curl http://127.0.0.1:8000/api/acceptance/scenario
+# A 提交核销（带幂等键；响应中断后用同一键重试）
+curl -X POST http://127.0.0.1:8000/api/acceptance/writeoff \
+  -H 'Content-Type: application/json' \
+  -d '{"方案编号":"REPA-A","依据编号":"BAS-WX-D-01","核销请求号":"KEY-A-1","办理人":"马磊"}'
+# B 用同一份依据申报
+curl -X POST http://127.0.0.1:8000/api/acceptance/writeoff \
+  -H 'Content-Type: application/json' \
+  -d '{"方案编号":"REPA-B","依据编号":"BAS-WX-D-01","核销请求号":"KEY-B-1"}'
+# 复核员签发范围更正（只证明西半幅）→ 自动生成 A/B 补核单
+curl -X POST http://127.0.0.1:8000/api/acceptance/corrections \
+  -H 'Content-Type: application/json' \
+  -d '{"依据编号":"BAS-WX-D-01","签发复核员":"沈括","更正后范围":{"range":"西半幅","interval":[0,0.5]},"更正原因":"定位依据只覆盖西台一半"}'
+# 溯源：原关闭单由哪张补核单续办、实际消耗哪个范围
+curl 'http://127.0.0.1:8000/api/acceptance/trace?basis_no=BAS-WX-D-01'
+```
+
+闭环测试：`cd backend && .venv/bin/python -m pytest tests/test_acceptance_closure.py -q`
+（15 个用例覆盖完整时间线、HTTP 幂等、跨部位隔离与隔离库迷你链；全量 `pytest tests/`
+为 83 个用例全部通过。）
+
 ## 约定
 
 - 全部模块共享`frontend/src/views/WorkbenchView.vue|tsx`和一套资源路由。

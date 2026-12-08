@@ -29,3 +29,6 @@ class EntryPayload(BaseModel):
 class ActionPayload(BaseModel):
     action: str
     remark: str | None = None
+    # 编排型动作的上下文参数（如验收凭据编号、幂等请求号、办理人、完成凭据）
+    context: dict[str, Any] = Field(default_factory=dict)
+    idempotency_key: str | None = None
